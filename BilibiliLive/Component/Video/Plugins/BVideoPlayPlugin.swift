@@ -86,6 +86,11 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
     private var lifecycleObservers = [NSObjectProtocol]()
     private var lastReportedSecond: Int?
     private let historyReportInterval: TimeInterval = 15
+    /// 离开前台的时间与当时的播放意图，用于回到前台时决定是否重建播放。
+    private var backgroundedAt: Date?
+    private var wasPlayingBeforeBackground = false
+    /// 后台停留超过该时长时，CDN 签名链接可能已过期，回到前台时刷新播放地址重建。
+    private let staleLinkThreshold: TimeInterval = 20 * 60
 
     init(playInfo: PlayInfo,
          detailData: PlayerDetailData,
@@ -430,15 +435,108 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
     }
 
     /// 按电源键待机、按 Home 键或切换 App 时播放器不会被关闭，playerDidDismiss 不会触发，
-    /// 因此在 App 失去焦点/进入后台时额外上报一次。
+    /// 因此在 App 失去焦点/进入后台时额外上报一次；回到前台时按需重建播放。
+    /// 同时监听 UIApplication 与 UIScene 通知，重复事件由状态去重。
     private func observeAppLifecycle() {
-        guard reportWatchHistory, lifecycleObservers.isEmpty else { return }
-        let names: [Notification.Name] = [UIApplication.willResignActiveNotification,
-                                          UIApplication.didEnterBackgroundNotification]
-        lifecycleObservers = names.map { name in
-            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.reportProgressInBackground()
+        guard lifecycleObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        let leaving: [Notification.Name] = [UIApplication.willResignActiveNotification,
+                                            UIApplication.didEnterBackgroundNotification,
+                                            UIScene.willDeactivateNotification,
+                                            UIScene.didEnterBackgroundNotification]
+        let entering: [Notification.Name] = [UIApplication.willEnterForegroundNotification,
+                                             UIScene.willEnterForegroundNotification]
+        let active: [Notification.Name] = [UIApplication.didBecomeActiveNotification,
+                                           UIScene.didActivateNotification]
+        lifecycleObservers += leaving.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.appWillLeaveForeground()
             }
+        }
+        lifecycleObservers += entering.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.appWillEnterForeground()
+            }
+        }
+        lifecycleObservers += active.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                // 仅失去焦点（如控制中心浮层）而未进入后台时，清除离开记录
+                self?.backgroundedAt = nil
+            }
+        }
+    }
+
+    private func appWillLeaveForeground() {
+        if backgroundedAt == nil {
+            backgroundedAt = Date()
+            if let player = playerVC?.player {
+                wasPlayingBeforeBackground = player.timeControlStatus != .paused
+            } else {
+                wasPlayingBeforeBackground = false
+            }
+        }
+        reportProgressInBackground()
+    }
+
+    private func appWillEnterForeground() {
+        guard let since = backgroundedAt else { return }
+        backgroundedAt = nil
+        let duration = Date().timeIntervalSince(since)
+        let shouldResume = wasPlayingBeforeBackground
+        Task { @MainActor [weak self] in
+            await self?.reloadAfterReturningToForeground(backgroundDuration: duration, shouldResume: shouldResume)
+        }
+    }
+
+    /// 回到前台时：若播放依赖本地代理（多 CDN 加速或字幕），App 挂起期间监听已失效，
+    /// 播放器会一直转圈；若在后台停留较久，CDN 签名链接可能已过期。
+    /// 这两种情况都用新的播放地址在当前位置重建播放。
+    @MainActor
+    private func reloadAfterReturningToForeground(backgroundDuration: TimeInterval, shouldResume: Bool) async {
+        guard let player = playerVC?.player else { return }
+        let usesLocalProxy = (playerDelegate?.httpPort ?? 0) > 0
+        guard usesLocalProxy || backgroundDuration >= staleLinkThreshold else { return }
+        let time = player.currentTime().seconds
+        guard time.isFinite, time > 0 else { return }
+        currentPlaybackTime = time
+        Logger.info("[player] 回到前台（后台 \(Int(backgroundDuration))s，本地代理 \(usesLocalProxy)），在 \(Int(time))s 处重建播放")
+
+        var urlInfo = playData.videoPlayURLInfo
+        do {
+            if playInfo.isBangumi {
+                urlInfo = try await WebRequest.requestPcgPlayUrl(aid: playData.aid, cid: playData.cid)
+            } else {
+                urlInfo = try await WebRequest.requestPlayUrl(aid: playData.aid, cid: playData.cid)
+            }
+        } catch {
+            Logger.warn("[player] 刷新播放地址失败，沿用原地址: \(error)")
+        }
+
+        let commonVC = playerVC?.parent as? CommonPlayerViewController
+        commonVC?.autoPlayWhenReady = false
+        defer {
+            DispatchQueue.main.async {
+                commonVC?.autoPlayWhenReady = true
+            }
+        }
+        do {
+            let generation = beginLoadGeneration()
+            try await playmedia(urlInfo: urlInfo,
+                                playerInfo: playData.playerInfo,
+                                generation: generation,
+                                maxQuality: lastMaxQuality,
+                                streamIndex: lastStreamIndex,
+                                isQualitySwitch: true)
+            if let newPlayer = playerVC?.player {
+                await newPlayer.seek(to: CMTime(seconds: currentPlaybackTime, preferredTimescale: 1), toleranceBefore: .zero, toleranceAfter: .zero)
+                if shouldResume {
+                    newPlayer.play()
+                } else {
+                    newPlayer.pause()
+                }
+            }
+        } catch {
+            Logger.warn("[player] 回到前台重建播放失败: \(error)")
         }
     }
 
