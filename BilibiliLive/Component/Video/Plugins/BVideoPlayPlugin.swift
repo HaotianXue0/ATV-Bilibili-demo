@@ -80,6 +80,13 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
     private var loadTask: Task<Void, Never>?
     private var loadGeneration = 0
 
+    // 观看进度上报：除退出播放器外，播放中定期上报、暂停时上报、App 失去焦点/进入后台时上报，
+    // 避免直接按电源键或 Home 键离开（播放器不会被关闭）时进度丢失。
+    private var historyReportTimer: Timer?
+    private var lifecycleObservers = [NSObjectProtocol]()
+    private var lastReportedSecond: Int?
+    private let historyReportInterval: TimeInterval = 15
+
     init(playInfo: PlayInfo,
          detailData: PlayerDetailData,
          reportWatchHistory: Bool = true,
@@ -98,6 +105,8 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
 
     deinit {
         networkLogTimer?.invalidate()
+        historyReportTimer?.invalidate()
+        lifecycleObservers.forEach { NotificationCenter.default.removeObserver($0) }
     }
 
     /// 供 DebugPlugin 浮层显示的网络诊断信息
@@ -129,6 +138,7 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
     func playerDidLoad(playerVC: AVPlayerViewController) {
         self.playerVC = playerVC
         playerVC.player = nil
+        observeAppLifecycle()
         startLoad(urlInfo: playData.videoPlayURLInfo, playerInfo: playData.playerInfo)
     }
 
@@ -140,10 +150,16 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
 
     func playerDidStart(player _: AVPlayer) {
         startNetworkLogging()
+        startHistoryReporting()
+    }
+
+    func playerDidPause(player: AVPlayer) {
+        reportProgressIfNeeded(player: player)
     }
 
     func playerDidCleanUp(player: AVPlayer) {
         stopNetworkLogging()
+        stopHistoryReporting()
         player.pause()
         player.replaceCurrentItem(with: nil)
     }
@@ -383,9 +399,66 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
     }
 
     func playerDidDismiss(playerVC: AVPlayerViewController) {
+        reportProgressIfNeeded(player: playerVC.player, force: true)
+    }
+
+    // MARK: - 观看进度上报
+
+    /// 上报当前播放进度。force 为 false 时，进度与上次上报相同则跳过。
+    private func reportProgressIfNeeded(player: AVPlayer? = nil, force: Bool = false) {
         guard reportWatchHistory else { return }
-        guard let currentTime = playerVC.player?.currentTime().seconds, currentTime > 0 else { return }
-        WebRequest.reportWatchHistory(aid: playData.aid, cid: playData.cid, currentTime: Int(currentTime), epid: playData.epid, seasonId: playData.seasonId, subType: playData.subType)
+        guard let seconds = (player ?? playerVC?.player)?.currentTime().seconds,
+              seconds.isFinite, seconds > 0
+        else { return }
+        let current = Int(seconds)
+        if !force, current == lastReportedSecond { return }
+        lastReportedSecond = current
+        WebRequest.reportWatchHistory(aid: playData.aid, cid: playData.cid, currentTime: current, epid: playData.epid, seasonId: playData.seasonId, subType: playData.subType)
+    }
+
+    private func startHistoryReporting() {
+        guard reportWatchHistory, historyReportTimer == nil else { return }
+        historyReportTimer = Timer.scheduledTimer(withTimeInterval: historyReportInterval, repeats: true) { [weak self] _ in
+            guard let self, self.playerVC?.player?.timeControlStatus == .playing else { return }
+            self.reportProgressIfNeeded()
+        }
+    }
+
+    private func stopHistoryReporting() {
+        historyReportTimer?.invalidate()
+        historyReportTimer = nil
+    }
+
+    /// 按电源键待机、按 Home 键或切换 App 时播放器不会被关闭，playerDidDismiss 不会触发，
+    /// 因此在 App 失去焦点/进入后台时额外上报一次。
+    private func observeAppLifecycle() {
+        guard reportWatchHistory, lifecycleObservers.isEmpty else { return }
+        let names: [Notification.Name] = [UIApplication.willResignActiveNotification,
+                                          UIApplication.didEnterBackgroundNotification]
+        lifecycleObservers = names.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.reportProgressInBackground()
+            }
+        }
+    }
+
+    private func removeLifecycleObservers() {
+        lifecycleObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        lifecycleObservers.removeAll()
+    }
+
+    /// 进入后台时申请短暂的后台执行时间，让上报请求有机会发出。
+    private func reportProgressInBackground() {
+        let app = UIApplication.shared
+        let backgroundTask = HistoryReportBackgroundTask()
+        backgroundTask.id = app.beginBackgroundTask(withName: "ReportWatchHistory") {
+            backgroundTask.end(app)
+        }
+        reportProgressIfNeeded()
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            backgroundTask.end(app)
+        }
     }
 
     /// 与资源加载器选主视频流的逻辑对齐，取出该流各 CDN host 的代表 URL，供起播轻量测速。
@@ -426,6 +499,8 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
 
     func playerWillCleanUp(playerVC: AVPlayerViewController) {
         invalidatePendingLoad(tearingDown: true)
+        stopHistoryReporting()
+        removeLifecycleObservers()
     }
 
     private func startLoad(urlInfo: VideoPlayURLInfo,
@@ -705,5 +780,16 @@ class BVideoPlayPlugin: NSObject, CommonPlayerPlugin {
             return
         }
         playerVC.player = player
+    }
+}
+
+/// 后台任务标识的引用盒，供到期回调与延时结束共享，保证只结束一次。
+private final class HistoryReportBackgroundTask {
+    var id: UIBackgroundTaskIdentifier = .invalid
+
+    func end(_ app: UIApplication) {
+        guard id != .invalid else { return }
+        app.endBackgroundTask(id)
+        id = .invalid
     }
 }
