@@ -314,8 +314,14 @@ class VideoDetailViewController: UIViewController {
             }
             if !isBangumi {
                 let playInfo = try await WebRequest.requestPlayerInfo(aid: aid, cid: cid == 0 ? data.View.cid : cid)
+                // 列表入口通常只带视频默认分P（P1）的 cid。上次看到的是其他分P时自动定位到该分P，
+                // 使「继续播放」可用；显式指定了非默认分P（如历史记录入口）时保持不变。
+                let lastPlayCidInPages = playInfo.last_play_cid > 0
+                    && (data.View.pages?.contains(where: { $0.cid == playInfo.last_play_cid }) ?? false)
                 if cid == 0 {
                     cid = playInfo.last_play_cid > 0 ? playInfo.last_play_cid : data.View.cid
+                } else if cid == data.View.cid, lastPlayCidInPages {
+                    cid = playInfo.last_play_cid
                 }
                 if playInfo.last_play_cid == cid, let page = data.View.pages?.first(where: { $0.cid == cid }) {
                     playTimeInSecond = playInfo.playTimeInSecond
